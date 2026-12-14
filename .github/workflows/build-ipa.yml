@@ -5,11 +5,7 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-13, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Show toolchain
@@ -20,18 +16,19 @@ jobs:
         run: brew install xcodegen
       - name: Generate Xcode project
         run: |
-          ls -la
           xcodegen generate --spec project.yml
-          ls -la
-      - name: Build archive (unsigned)
+      - name: Build app (unsigned)
         run: |
           set -o pipefail
-          xcodebuild -project AliADB.xcodeproj -scheme AliADB -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/AliADB.xcarchive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
+          xcodebuild -project AliADB.xcodeproj -scheme AliADB -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
       - name: Package IPA
         if: success()
         run: |
+          APP=$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 6 -type d -name "AliADB.app" | head -n 1)
+          echo "APP=$APP"
+          test -n "$APP"
           mkdir -p build/Payload
-          cp -R build/AliADB.xcarchive/Products/Applications/AliADB.app build/Payload/AliADB.app
+          cp -R "$APP" build/Payload/AliADB.app
           cd build
           zip -qry AliADB.ipa Payload
           ls -la AliADB.ipa
@@ -39,14 +36,14 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: AliADB-ipa-${{ matrix.os }}
+          name: AliADB-ipa
           path: build/AliADB.ipa
           if-no-files-found: error
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ matrix.os }}
+          name: build-log
           path: |
             build.log
             AliADB.xcodeproj/project.pbxproj
