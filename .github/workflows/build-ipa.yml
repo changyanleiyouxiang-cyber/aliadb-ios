@@ -1,4 +1,4 @@
-name: Build unsigned IPA
+﻿name: Build unsigned IPA
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - name: Checkout
