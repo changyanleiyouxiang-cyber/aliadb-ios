@@ -1,0 +1,24 @@
+name: mac probe
+on:
+  workflow_dispatch:
+jobs:
+  p0_macos_13:
+    runs-on: macos-13
+    steps:
+      - run: sw_vers && uname -m
+  p1_macos_14:
+    runs-on: macos-14
+    steps:
+      - run: sw_vers && uname -m
+  p2_macos_15:
+    runs-on: macos-15
+    steps:
+      - run: sw_vers && uname -m
+  p3_macos_14_intel:
+    runs-on: macos-14-intel
+    steps:
+      - run: sw_vers && uname -m
+  p4_macos_latest:
+    runs-on: macos-latest
+    steps:
+      - run: sw_vers && uname -m
