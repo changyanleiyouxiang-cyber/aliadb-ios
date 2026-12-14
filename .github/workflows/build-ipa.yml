@@ -1,81 +1,49 @@
 name: Build unsigned IPA
-
 on:
-  workflow_dispatch:
   push:
-    branches: [ main, master ]
-
-permissions:
-  contents: read
-
+    branches: [ main ]
+  workflow_dispatch:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 60
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Show toolchain
         run: |
           xcodebuild -version
-          xcode-select -p
-          ls -la
-
+          sw_vers
       - name: Install xcodegen
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
-          xcodegen --version
-
+        run: brew install xcodegen
       - name: Generate Xcode project
-        run: xcodegen generate --spec project.yml
-
+        run: |
+          ls -la
+          xcodegen generate --spec project.yml
+          ls -la
       - name: Build archive (unsigned)
         run: |
           set -o pipefail
-          xcodebuild \
-            -project AliADB.xcodeproj \
-            -scheme AliADB \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath build/AliADB.xcarchive \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            clean archive | tee build.log
-
+          xcodebuild -project AliADB.xcodeproj -scheme AliADB -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/AliADB.xcarchive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" build 2>&1 | tee build.log
       - name: Package IPA
+        if: success()
         run: |
-          set -e
-          APP="build/AliADB.xcarchive/Products/Applications/AliADB.app"
-          test -d "$APP" || { echo "APP not found: $APP"; ls -R build/AliADB.xcarchive | head -50; exit 1; }
-          rm -rf build/Payload build/AliADB.ipa
           mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
+          cp -R build/AliADB.xcarchive/Products/Applications/AliADB.app build/Payload/AliADB.app
           cd build
           zip -qry AliADB.ipa Payload
-          ls -lh AliADB.ipa
-          unzip -l AliADB.ipa | head -20
-
+          ls -la AliADB.ipa
       - name: Upload IPA
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AliADB-ipa
           path: build/AliADB.ipa
           if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload build log on failure
-        if: failure()
+      - name: Upload build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
           path: |
             build.log
             AliADB.xcodeproj/project.pbxproj
-          if-no-files-found: ignore
+          if-no-files-found: warn

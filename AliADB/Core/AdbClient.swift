@@ -1,344 +1,406 @@
 import Foundation
 
-/// ADB 客户端：完成 CNXN/AUTH 握手，提供 shell / sync(push,pull) / 流式读写能力
+/// A logical ADB stream multiplexed over the single transport connection.
+final class AdbStream {
+    let localId: UInt32
+    var remoteId: UInt32 = 0
+    var buffer = Data()
+    var opened = false
+    var closed = false
+    var failure: String?
+
+    init(localId: UInt32) {
+        self.localId = localId
+    }
+}
+
+struct RemoteFile {
+    let name: String
+    let size: Int
+    let mode: UInt32
+    let mtime: UInt32
+
+    var isDirectory: Bool { (mode & 0o170000) == 0o040000 }
+    var isSymlink: Bool { (mode & 0o170000) == 0o120000 }
+}
+
+/// ADB transport: CNXN/AUTH handshake, stream multiplexing, shell and sync.
 final class AdbClient {
+
     private let socket = AdbSocket()
+    private let lock = NSCondition()
+    private var streams: [UInt32: AdbStream] = [:]
     private var nextLocalId: UInt32 = 1
-    private var maxPayload: Int = 4096
-    private var streamBuffer = Data()
-    private let lock = NSRecursiveLock()
+    private var readerActive = false
+    private var readerStopped = false
 
-    private(set) var deviceBanner: String = ""
-    private(set) var isConnected = false
+    private(set) var banner: String = ""
+    private(set) var connected = false
+    private(set) var maxPayload: Int = 256 * 1024
 
-    // MARK: 连接与握手
+    // MARK: - Connection
 
-    func connect(host: String, port: UInt16, timeout: Int = 8) throws {
-        lock.lock(); defer { lock.unlock() }
-        try socket.connect(host: host, port: port, timeoutSeconds: timeout)
-        try handshake()
-        isConnected = true
+    func connect(host: String, port: UInt16, timeout: TimeInterval = 10) throws {
+        try socket.connect(host: host, port: port, timeout: timeout)
+        try handshake(timeout: timeout)
+        connected = true
+        startReader()
     }
 
-    private func handshake() throws {
-        let banner = "host::\u{0}"
-        let cnxn = AdbMessage(command: AdbCommand.CNXN,
-                              arg0: 0x01000000,
-                              arg1: UInt32(256 * 1024),
-                              payload: Data(banner.utf8))
-        try sendMessage(cnxn)
+    private func handshake(timeout: TimeInterval) throws {
+        let features = "host::features=shell_v2,cmd,stat_v2,ls_v2\0"
+        let cnxn = AdbMessage.encode(command: AdbCmd.CNXN,
+                                     arg0: 0x01000001,
+                                     arg1: UInt32(maxPayload),
+                                     payload: Data(features.utf8))
+        try socket.send(cnxn, timeout: timeout)
 
         var attempts = 0
         while attempts < 8 {
-            let msg = try receiveMessage()
-            switch msg.command {
-            case AdbCommand.CNXN:
-                maxPayload = max(1024, min(Int(msg.arg1), 256 * 1024))
-                deviceBanner = String(decoding: msg.payload, as: UTF8.self)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\u{0}"))
-                return
-            case AdbCommand.AUTH:
-                if msg.arg0 == AdbAuthType.token {
-                    guard let signature = AdbCrypto.shared.sign(token: msg.payload) else {
-                        throw AdbError.protocolError("RSA 签名失败")
-                    }
-                    try sendMessage(AdbMessage(command: AdbCommand.AUTH,
-                                               arg0: AdbAuthType.signature,
-                                               arg1: 0,
-                                               payload: signature))
-                } else if msg.arg0 == AdbAuthType.publicKey {
-                    guard let payload = AdbCrypto.shared.publicKeyPayload() else {
-                        throw AdbError.protocolError("公钥生成失败")
-                    }
-                    try sendMessage(AdbMessage(command: AdbCommand.AUTH,
-                                               arg0: AdbAuthType.publicKey,
-                                               arg1: 0,
-                                               payload: payload))
-                } else {
-                    throw AdbError.authRejected
-                }
-            default:
-                break
-            }
             attempts += 1
+            let msg = try readMessage(timeout: timeout)
+            switch msg.command {
+            case AdbCmd.CNXN:
+                banner = String(decoding: msg.payload, as: UTF8.self)
+                if msg.arg1 > 0 && msg.arg1 < 8 * 1024 * 1024 {
+                    maxPayload = Int(msg.arg1)
+                }
+                return
+            case AdbCmd.AUTH:
+                let kind = msg.arg0
+                if kind == 1 {
+                    let sig = try AdbKeys.shared.sign(token: msg.payload)
+                    try sendMessage(command: AdbCmd.AUTH, arg0: 2, arg1: 0, payload: sig, timeout: timeout)
+                } else {
+                    var payload = try AdbKeys.shared.publicKeyBlob()
+                    payload.append(contentsOf: Array(" ali@ios\0".utf8))
+                    try sendMessage(command: AdbCmd.AUTH, arg0: 2, arg1: 0, payload: payload, timeout: timeout)
+                }
+            case AdbCmd.CLSE:
+                throw AdbError.authFailed("device closed the connection during authentication")
+            default:
+                continue
+            }
         }
-        throw AdbError.authRejected
+        throw AdbError.authFailed("authentication loop exceeded limit; please confirm the debug prompt on the head unit")
     }
 
     func disconnect() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        readerStopped = true
+        for (_, s) in streams {
+            s.closed = true
+            s.failure = "disconnected"
+        }
+        streams.removeAll()
+        lock.broadcast()
+        lock.unlock()
         socket.close()
-        isConnected = false
-        streamBuffer.removeAll()
+        connected = false
+        readerActive = false
     }
 
-    func setReadTimeout(_ seconds: Int) {
-        socket.setReadTimeout(seconds)
+    // MARK: - Reader loop
+
+    private func startReader() {
+        lock.lock()
+        if readerActive {
+            lock.unlock()
+            return
+        }
+        readerActive = true
+        readerStopped = false
+        lock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            while true {
+                self.lock.lock()
+                let stopped = self.readerStopped
+                self.lock.unlock()
+                if stopped { break }
+                do {
+                    let msg = try self.readMessage(timeout: 3600)
+                    self.dispatch(msg)
+                } catch {
+                    self.failAllStreams("\(error.localizedDescription)")
+                    break
+                }
+            }
+            self.lock.lock()
+            self.readerActive = false
+            self.lock.unlock()
+        }
     }
 
-    // MARK: 基础报文
-
-    private func sendMessage(_ msg: AdbMessage) throws {
-        try socket.write(msg.encoded())
+    private func failAllStreams(_ reason: String) {
+        lock.lock()
+        for (_, s) in streams {
+            s.closed = true
+            s.failure = reason
+        }
+        connected = false
+        lock.broadcast()
+        lock.unlock()
     }
 
-    private func receiveMessage() throws -> AdbMessage {
-        let head = try socket.readExact(AdbMessage.headerSize)
-        let command = head.readLE(0)
-        let arg0 = head.readLE(4)
-        let arg1 = head.readLE(8)
-        let length = Int(head.readLE(12))
-        let magic = head.readLE(20)
-        if command ^ 0xFFFFFFFF != magic { throw AdbError.protocolError("magic 校验失败") }
-        if length < 0 || length > 4 * 1024 * 1024 { throw AdbError.protocolError("报文长度异常") }
-        var payload = Data()
-        if length > 0 { payload = try socket.readExact(length) }
-        return AdbMessage(command: command, arg0: arg0, arg1: arg1, payload: payload)
+    private func dispatch(_ msg: AdbMessage) {
+        lock.lock()
+        let stream = streams[msg.arg1]
+        switch msg.command {
+        case AdbCmd.OKAY:
+            if let s = stream {
+                s.remoteId = msg.arg0
+                s.opened = true
+            }
+            lock.broadcast()
+            lock.unlock()
+        case AdbCmd.WRTE:
+            if let s = stream {
+                s.buffer.append(msg.payload)
+                let remote = msg.arg0
+                let local = msg.arg1
+                lock.broadcast()
+                lock.unlock()
+                try? sendMessage(command: AdbCmd.OKAY, arg0: local, arg1: remote, payload: Data(), timeout: 10)
+            } else {
+                lock.unlock()
+            }
+        case AdbCmd.CLSE:
+            if let s = stream {
+                s.closed = true
+            }
+            lock.broadcast()
+            lock.unlock()
+        default:
+            lock.unlock()
+        }
     }
 
-    // MARK: 流（service）
-
-    struct Stream {
-        let localId: UInt32
-        let remoteId: UInt32
+    private func readMessage(timeout: TimeInterval) throws -> AdbMessage {
+        let header = try socket.readExact(24, timeout: timeout)
+        let length = Int(header.readLE32(at: 12))
+        let payload = length > 0 ? try socket.readExact(length, timeout: timeout) : Data()
+        return try AdbMessage.decode(header: header, payload: payload)
     }
 
-    private func nextId() -> UInt32 {
+    private func sendMessage(command: UInt32, arg0: UInt32, arg1: UInt32, payload: Data, timeout: TimeInterval) throws {
+        let data = AdbMessage.encode(command: command, arg0: arg0, arg1: arg1, payload: payload)
+        try socket.send(data, timeout: timeout)
+    }
+
+    // MARK: - Streams
+
+    func openStream(_ service: String, timeout: TimeInterval = 15) throws -> AdbStream {
+        lock.lock()
+        let localId = nextLocalId
         nextLocalId += 1
-        if nextLocalId == 0 { nextLocalId = 2 }
-        return nextLocalId
-    }
+        let stream = AdbStream(localId: localId)
+        streams[localId] = stream
+        lock.unlock()
 
-    func openStream(_ service: String) throws -> Stream {
         var payload = Data(service.utf8)
         payload.append(0)
-        let id = nextId()
-        try sendMessage(AdbMessage(command: AdbCommand.OPEN, arg0: 0, arg1: id, payload: payload))
-        while true {
-            let msg = try receiveMessage()
-            if msg.command == AdbCommand.OKAY && msg.arg1 == id {
-                return Stream(localId: id, remoteId: msg.arg0)
-            }
-            if msg.command == AdbCommand.CLSE && msg.arg1 == id {
-                throw AdbError.remote("设备拒绝打开服务：\(service)")
-            }
-            absorbUnexpected(msg)
+        try sendMessage(command: AdbCmd.OPEN, arg0: localId, arg1: 0, payload: payload, timeout: timeout)
+
+        lock.lock()
+        let deadline = Date().addingTimeInterval(timeout)
+        while !stream.opened && !stream.closed && Date() < deadline {
+            _ = lock.wait(until: Date().addingTimeInterval(0.05))
         }
+        let ok = stream.opened
+        let failure = stream.failure
+        lock.unlock()
+
+        if ok { return stream }
+        if let f = failure { throw AdbError.io(f) }
+        throw AdbError.io("open stream timeout: \(service)")
     }
 
-    private func closeStream(_ stream: Stream) {
-        try? sendMessage(AdbMessage(command: AdbCommand.CLSE, arg0: stream.localId, arg1: stream.remoteId))
-    }
-
-    private func absorbUnexpected(_ msg: AdbMessage) {
-        if msg.command == AdbCommand.WRTE {
-            streamBuffer.append(msg.payload)
-        }
-    }
-
-    /// 写数据到流：自动按 maxPayload 分片，并等待设备确认窗口
-    private func writeStream(_ stream: Stream, data: Data) throws {
+    func write(_ stream: AdbStream, data: Data, timeout: TimeInterval = 20) throws {
         var offset = 0
+        let step = min(maxPayload, 64 * 1024)
         while offset < data.count {
-            let end = min(offset + maxPayload, data.count)
+            let end = min(offset + step, data.count)
             let chunk = data.subdata(in: offset..<end)
-            try sendMessage(AdbMessage(command: AdbCommand.WRTE,
-                                       arg0: stream.remoteId,
-                                       arg1: stream.localId,
-                                       payload: chunk))
+            lock.lock()
+            let remote = stream.remoteId
+            lock.unlock()
+            try sendMessage(command: AdbCmd.WRTE, arg0: stream.localId, arg1: remote, payload: chunk, timeout: timeout)
             offset = end
-            try waitForOkay(stream)
+            Thread.sleep(forTimeInterval: 0.005)
         }
     }
 
-    private func waitForOkay(_ stream: Stream) throws {
-        while true {
-            let msg = try receiveMessage()
-            if msg.command == AdbCommand.OKAY && msg.arg1 == stream.localId { return }
-            if msg.command == AdbCommand.CLSE && msg.arg1 == stream.localId {
-                throw AdbError.remote("设备关闭了数据通道")
+    func read(_ stream: AdbStream, count: Int, timeout: TimeInterval = 20) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while stream.buffer.count < count {
+            if let f = stream.failure, stream.buffer.count < count {
+                throw AdbError.io(f)
             }
-            if msg.command == AdbCommand.WRTE && msg.arg1 == stream.localId {
-                streamBuffer.append(msg.payload)
-                try sendMessage(AdbMessage(command: AdbCommand.OKAY,
-                                          arg0: msg.arg0, arg1: stream.localId))
+            if stream.closed && stream.buffer.count < count {
+                throw AdbError.io("stream closed")
             }
+            if Date() > deadline {
+                throw AdbError.timeout("stream read timeout")
+            }
+            _ = lock.wait(until: Date().addingTimeInterval(0.05))
         }
-    }
-
-    /// 从流中精确读取 count 字节（不足时抛 closed）
-    private func readStream(_ stream: Stream, count: Int) throws -> Data {
-        while streamBuffer.count < count {
-            let msg = try receiveMessage()
-            if msg.command == AdbCommand.WRTE && msg.arg1 == stream.localId {
-                streamBuffer.append(msg.payload)
-                try sendMessage(AdbMessage(command: AdbCommand.OKAY,
-                                          arg0: msg.arg0, arg1: stream.localId))
-            } else if msg.command == AdbCommand.CLSE && msg.arg1 == stream.localId {
-                if streamBuffer.isEmpty { throw AdbError.closed }
-                break
-            }
-        }
-        let take = min(count, streamBuffer.count)
-        let out = streamBuffer.prefix(take)
-        streamBuffer.removeFirst(take)
+        let out = stream.buffer.prefix(count)
+        stream.buffer.removeFirst(count)
         return Data(out)
     }
 
-    // MARK: Shell
+    func readRest(_ stream: AdbStream, timeout: TimeInterval = 30) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if stream.closed {
+                let out = stream.buffer
+                stream.buffer.removeAll()
+                return out
+            }
+            if let f = stream.failure, stream.buffer.isEmpty {
+                throw AdbError.io(f)
+            }
+            if Date() > deadline {
+                let out = stream.buffer
+                stream.buffer.removeAll()
+                return out
+            }
+            _ = lock.wait(until: Date().addingTimeInterval(0.05))
+        }
+    }
 
-    /// 执行一条 shell 命令，返回合并输出（stdout + stderr）
-    func shell(_ command: String, timeoutSeconds: Int = 120) throws -> String {
-        lock.lock(); defer { lock.unlock() }
-        socket.setReadTimeout(timeoutSeconds)
-        defer { socket.setReadTimeout(15) }
-        let stream = try openStream("shell:\(command)")
-        streamBuffer.removeAll()
-        var out = Data()
-        var finished = false
-        while !finished {
-            do {
-                let msg = try receiveMessage()
-                if msg.command == AdbCommand.WRTE && msg.arg1 == stream.localId {
-                    out.append(msg.payload)
-                    try sendMessage(AdbMessage(command: AdbCommand.OKAY,
-                                              arg0: msg.arg0, arg1: stream.localId))
-                } else if msg.command == AdbCommand.CLSE && msg.arg1 == stream.localId {
-                    finished = true
-                }
-            } catch AdbError.timeout {
-                break
-            } catch AdbError.closed {
+    func closeStream(_ stream: AdbStream, timeout: TimeInterval = 5) {
+        lock.lock()
+        let remote = stream.remoteId
+        streams.removeValue(forKey: stream.localId)
+        lock.unlock()
+        try? sendMessage(command: AdbCmd.CLSE, arg0: stream.localId, arg1: remote, payload: Data(), timeout: timeout)
+    }
+
+    // MARK: - Shell
+
+    func shell(_ command: String, timeout: TimeInterval = 30) throws -> String {
+        let stream = try openStream("shell:" + command)
+        defer { closeStream(stream) }
+        let data = try readRest(stream, timeout: timeout)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    // MARK: - Sync protocol
+
+    private struct SyncChannel {
+        let stream: AdbStream
+    }
+
+    private func openSync() throws -> SyncChannel {
+        SyncChannel(stream: try openStream("sync:"))
+    }
+
+    func listDirectory(_ path: String) throws -> [RemoteFile] {
+        let ch = try openSync()
+        defer { closeStream(ch.stream) }
+        var request = Data()
+        request.appendLE(SyncId.LIST)
+        request.append(contentsOf: Array(path.utf8))
+        request.append(0)
+        try write(ch.stream, data: request)
+
+        var files: [RemoteFile] = []
+        while true {
+            let head = try read(ch.stream, count: 4)
+            let id = head.readLE32(at: 0)
+            if id == SyncId.DONE { break }
+            if id == SyncId.FAIL {
+                let len = try read(ch.stream, count: 4).readLE32(at: 0)
+                _ = len
                 break
             }
+            let meta = try read(ch.stream, count: 16)
+            if id == SyncId.OKAY { break }
+            guard id == SyncId.STAT || id == SyncId.LIST || id > 0 else { break }
+            let mode = meta.readLE32(at: 0)
+            let size = Int(meta.readLE32(at: 4))
+            let mtime = meta.readLE32(at: 8)
+            let nameLen = Int(meta.readLE32(at: 12))
+            if nameLen <= 0 || nameLen > 4096 { break }
+            let nameData = try read(ch.stream, count: nameLen)
+            let name = String(decoding: nameData, as: UTF8.self)
+            files.append(RemoteFile(name: name, size: size, mode: mode, mtime: mtime))
         }
-        closeStream(stream)
-        return String(decoding: out, as: UTF8.self)
+        return files
     }
 
-    /// 执行 shell 并返回原始字节（如 screencap 截屏）
-    func shellData(_ command: String, timeoutSeconds: Int = 120) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        socket.setReadTimeout(timeoutSeconds)
-        defer { socket.setReadTimeout(15) }
-        let stream = try openStream("shell:\(command)")
-        streamBuffer.removeAll()
-        var out = Data()
-        var finished = false
-        while !finished {
-            do {
-                let msg = try receiveMessage()
-                if msg.command == AdbCommand.WRTE && msg.arg1 == stream.localId {
-                    out.append(msg.payload)
-                    try sendMessage(AdbMessage(command: AdbCommand.OKAY,
-                                              arg0: msg.arg0, arg1: stream.localId))
-                } else if msg.command == AdbCommand.CLSE && msg.arg1 == stream.localId {
-                    finished = true
-                }
-            } catch AdbError.timeout {
-                break
-            } catch AdbError.closed {
-                break
-            }
-        }
-        closeStream(stream)
-        return out
+    func upload(localURL: URL, remotePath: String) throws {
+        let data = try Data(contentsOf: localURL)
+        try upload(data: data, remotePath: remotePath)
     }
 
-    // MARK: Sync（文件传输）
-
-    private struct SyncResult {
-        let id: String
-        let length: Int
-    }
-
-    private func readSyncHeader(_ stream: Stream) throws -> SyncResult {
-        let head = try readStream(stream, count: 8)
-        guard head.count == 8 else { throw AdbError.protocolError("sync 头不完整") }
-        let id = String(decoding: head.prefix(4), as: UTF8.self)
-        let len = Int(head.readLE(4))
-        return SyncResult(id: id, length: len)
-    }
-
-    private func syncPackage(_ id: String, payload: Data) -> Data {
-        var out = Data()
-        out.append(Data(id.utf8))
-        out.appendLE(UInt32(payload.count))
-        out.append(payload)
-        return out
-    }
-
-    func push(data: Data, remotePath: String, mode: Int = 420, progress: ((Double) -> Void)? = nil) throws {
-        lock.lock(); defer { lock.unlock() }
-        socket.setReadTimeout(120)
-        defer { socket.setReadTimeout(15) }
-        let stream = try openStream("sync:")
-        streamBuffer.removeAll()
-
-        let spec = "\(remotePath),\(mode)"
-        try writeStream(stream, data: syncPackage("SEND", payload: Data(spec.utf8)))
+    func upload(data: Data, remotePath: String) throws {
+        let ch = try openSync()
+        defer { closeStream(ch.stream) }
+        var request = Data()
+        request.appendLE(SyncId.SEND)
+        request.append(contentsOf: Array((remotePath + ",33188").utf8))
+        request.append(0)
+        try write(ch.stream, data: request)
 
         var offset = 0
         let chunkSize = 64 * 1024
         while offset < data.count {
             let end = min(offset + chunkSize, data.count)
-            let piece = data.subdata(in: offset..<end)
-            try writeStream(stream, data: syncPackage("DATA", payload: piece))
+            var header = Data()
+            header.appendLE(SyncId.DATA)
+            header.appendLE(UInt32(end - offset))
+            var payload = header
+            payload.append(data.subdata(in: offset..<end))
+            try write(ch.stream, data: payload)
             offset = end
-            progress?(Double(offset) / Double(max(1, data.count)))
         }
         var done = Data()
-        done.appendLE(UInt32(Int(Date().timeIntervalSince1970)))
-        try writeStream(stream, data: syncPackage("DONE", payload: done))
+        done.appendLE(SyncId.DONE)
+        done.appendLE(UInt32(0))
+        try write(ch.stream, data: done)
 
-        let result = try readSyncHeader(stream)
-        if result.id == "FAIL" {
-            let message = try readStream(stream, count: result.length)
-            closeStream(stream)
-            throw AdbError.remote(String(decoding: message, as: UTF8.self))
+        let reply = try read(ch.stream, count: 8)
+        let replyId = reply.readLE32(at: 0)
+        if replyId != SyncId.OKAY {
+            throw AdbError.io("upload failed (sync reply \(replyId))")
         }
-        closeStream(stream)
     }
 
-    func pull(remotePath: String, progress: ((Double) -> Void)? = nil) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        socket.setReadTimeout(120)
-        defer { socket.setReadTimeout(15) }
-        let stream = try openStream("sync:")
-        streamBuffer.removeAll()
-        try writeStream(stream, data: syncPackage("RECV", payload: Data(remotePath.utf8)))
+    func download(remotePath: String) throws -> Data {
+        let ch = try openSync()
+        defer { closeStream(ch.stream) }
+        var request = Data()
+        request.appendLE(SyncId.RECV)
+        request.append(contentsOf: Array(remotePath.utf8))
+        request.append(0)
+        try write(ch.stream, data: request)
 
         var out = Data()
-        var expected = 0
         while true {
-            let head = try readSyncHeader(stream)
-            switch head.id {
-            case "DATA":
-                expected += head.length
-                let chunk = try readStream(stream, count: head.length)
-                out.append(chunk)
-                if expected > 0 { progress?(Double(out.count) / Double(expected)) }
-            case "DONE":
-                closeStream(stream)
-                return out
-            case "FAIL":
-                let message = try readStream(stream, count: head.length)
-                closeStream(stream)
-                throw AdbError.remote(String(decoding: message, as: UTF8.self))
-            default:
-                closeStream(stream)
-                throw AdbError.protocolError("未知 sync 响应 \(head.id)")
+            let head = try read(ch.stream, count: 8)
+            let id = head.readLE32(at: 0)
+            let len = Int(head.readLE32(at: 4))
+            if id == SyncId.DATA {
+                if len > 0 {
+                    let chunk = try read(ch.stream, count: len)
+                    out.append(chunk)
+                }
+            } else if id == SyncId.DONE {
+                break
+            } else if id == SyncId.FAIL {
+                throw AdbError.io("remote file not found: \(remotePath)")
+            } else {
+                break
             }
         }
-    }
-
-    /// 车机上是否存在该路径
-    func exists(_ remotePath: String) -> Bool {
-        let out = (try? shell("ls -d \(shellEscape(remotePath)) 2>/dev/null")) ?? ""
-        return !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    func shellEscape(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return out
     }
 }
