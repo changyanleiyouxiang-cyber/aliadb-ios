@@ -1,0 +1,34 @@
+name: AliADB
+options:
+  bundleIdPrefix: com.ali
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  AliADB:
+    type: application
+    platform: iOS
+    sources:
+      - path: AliADB
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ali.adb
+        PRODUCT_NAME: AliADB
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_KEY_CFBundleDisplayName: "阿离ADB"
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "阿离ADB 需要访问局域网，用于连接车机的无线调试端口（默认 5555）"
+        INFOPLIST_KEY_NSCameraUsageDescription: "用于拍摄图片设置为车机壁纸"
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "用于选择图片设置为车机壁纸或开机动画"
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "用于保存从车机下载的文件"
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
+        INFOPLIST_KEY_UIFileSharingEnabled: "YES"
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: "YES"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic

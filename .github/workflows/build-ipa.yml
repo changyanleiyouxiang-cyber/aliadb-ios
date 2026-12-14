@@ -1,0 +1,84 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: AliADB
+        run: xcodegen generate
+
+      - name: Build archive (unsigned)
+        working-directory: AliADB
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project AliADB.xcodeproj \
+            -scheme AliADB \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/AliADB.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            clean archive | tee build.log
+
+      - name: Package IPA
+        working-directory: AliADB
+        run: |
+          set -e
+          APP="build/AliADB.xcarchive/Products/Applications/AliADB.app"
+          test -d "$APP" || { echo "APP not found: $APP"; exit 1; }
+          rm -rf build/Payload build/AliADB.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry AliADB.ipa Payload
+          ls -lh AliADB.ipa
+          unzip -l AliADB.ipa | head -20
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AliADB-ipa
+          path: AliADB/build/AliADB.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            AliADB/build.log
+            AliADB/AliADB.xcodeproj/project.pbxproj
+          if-no-files-found: ignore
