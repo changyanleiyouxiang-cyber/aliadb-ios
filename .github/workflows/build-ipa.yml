@@ -5,7 +5,11 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Show toolchain
@@ -22,7 +26,7 @@ jobs:
       - name: Build archive (unsigned)
         run: |
           set -o pipefail
-          xcodebuild -project AliADB.xcodeproj -scheme AliADB -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/AliADB.xcarchive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" build 2>&1 | tee build.log
+          xcodebuild -project AliADB.xcodeproj -scheme AliADB -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/AliADB.xcarchive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
       - name: Package IPA
         if: success()
         run: |
@@ -35,14 +39,14 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: AliADB-ipa
+          name: AliADB-ipa-${{ matrix.os }}
           path: build/AliADB.ipa
           if-no-files-found: error
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: build-log-${{ matrix.os }}
           path: |
             build.log
             AliADB.xcodeproj/project.pbxproj
