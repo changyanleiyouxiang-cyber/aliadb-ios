@@ -45,12 +45,12 @@ enum SyncId {
 extension Data {
     mutating func appendLE(_ v: UInt32) {
         var value = v.littleEndian
-        withUnsafeBytes(of: &value) { self.append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &value) { self.append(contentsOf: $0) }
     }
 
     mutating func appendLE(_ v: UInt16) {
         var value = v.littleEndian
-        withUnsafeBytes(of: &value) { self.append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &value) { self.append(contentsOf: $0) }
     }
 
     func readLE32(at offset: Int) -> UInt32 {

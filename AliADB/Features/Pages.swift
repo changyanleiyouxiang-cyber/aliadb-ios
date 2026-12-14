@@ -272,7 +272,7 @@ struct InstallPage: View {
                 AliOutput(text: store.output)
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
                 if let url = urls.first {
@@ -365,7 +365,7 @@ struct FilesPage: View {
             }
         }
         .onAppear { reload() }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 upload(url)
             }
@@ -530,7 +530,7 @@ struct BootAnimationPage: View {
                     .foregroundColor(store.theme.isDark ? Color.white.opacity(0.6) : Color(hex: "#4B5563"))
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
                 frames = urls
@@ -597,7 +597,7 @@ struct WallpaperPage: View {
                 AliOutput(text: store.output)
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.image]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 picked = url
             }
